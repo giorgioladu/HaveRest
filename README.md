@@ -87,12 +87,12 @@ Crea un file `config.json`:
 }
 ```
 Valori utili per max_bytes nel config.json:
-Valore   Significato
-0        Nessun limite
-10737418240      10 GB
-53687091200         50 GB
-107374182400         100 GB
-1099511627776         1 TB
+Valore   Significato  
+0        Nessun limite  
+10737418240      10 GB  
+53687091200         50 GB  
+107374182400         100 GB  
+1099511627776         1 TB  
 
 
 | Campo | Descrizione |
