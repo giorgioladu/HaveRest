@@ -3,42 +3,46 @@
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation; either version 2 of the License, or
  * (at your option) any later version.
- * 
+ *
  * This program is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
- * 
+ *
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
  * MA 02110-1301, USA.
- * 
+ *
  */
- 
- /* config.json 
-		  {
-			"repo_dir": "/var/lib/restic-repos",
-			"append_only": true,
-			"global_max_parallel": 4,
-			"metrics_user": "prometheus",
-			"metrics_pass": "passwordMetricsInChiaro",
-			"users": {
-				"user1": {
-					"hash": "$2a$10$X................",
-					"max_mbps": 50
-				},
-				"server2": {
-					"hash": "$2a$10$X.................",
-					"max_mbps": 0 // 0 = no limits!!
-					"max_bytes": 0 // 0 = nessun limite
-				}
-			}
-		}
 
+/* config.json
+{
+  "repo_dir":            "/var/lib/restic-repos",
+  "append_only":         true,
+  "global_max_parallel": 4,
+  "metrics_user":        "prometheus",
+  "metrics_pass":        "passwordMetricsInChiaro",
+  "users": {
+    "user1": {
+      "hash":      "$2a$12$X................",
+      "max_mbps":  50,
+      "max_bytes": 54000000000
+    },
+    "server2": {
+      "hash":      "$2a$12$X.................",
+      "max_mbps":  0,
+      "max_bytes": 0
+    }
+  }
+}
+
+  max_mbps  : 0 = nessun limite di banda
+  max_bytes : 0 = nessuna quota (in byte)
+  hash      : bcrypt; con costo alto la prima richiesta è lenta, le
+              successive no (cache della verifica, vedi middleware.go)
 */
- 
- 
+
 package main
 
 import (
@@ -53,8 +57,8 @@ import (
 // ---------------------------------------------------------------------------
 
 type UserEntry struct {
-	Hash    string `json:"hash"`
-	MaxMbps int    `json:"max_mbps"`
+	Hash     string `json:"hash"`
+	MaxMbps  int    `json:"max_mbps"`
 	MaxBytes int64  `json:"max_bytes"` // 0 = nessun limite
 }
 
@@ -74,9 +78,9 @@ type Config struct {
 var (
 	config   Config
 	configMu sync.RWMutex
-	
-   // Semaforo per limitare le operazioni pesanti concorrenti
-    backupSemaphore chan struct{}
+
+	// Semaforo per limitare le operazioni pesanti concorrenti
+	backupSemaphore chan struct{}
 )
 
 // ---------------------------------------------------------------------------
@@ -131,6 +135,6 @@ func reloadConfig(path string) {
 	configMu.Lock()
 	config = newCfg
 	configMu.Unlock()
-	initQuotas(newCfg) 
+	initQuotas(newCfg)
 	log.Printf("INFO Config ricaricata: %d utenti", len(newCfg.Users))
 }

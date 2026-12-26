@@ -1,20 +1,31 @@
 package main
 
+// ---- v1.2 ----
+// LIST parallelo: le sottocartelle di data/ sono lette con un worker pool (errgroup).
+// LIST rigoroso: salta solo ciò che è sparito; ogni altro errore (es. permission
+// denied) risponde 500 invece di restituire una lista incompleta.
+// Nuovo endpoint GET /{user}/quota. Rimosso codice morto (handleConfigHead duplicato).
+
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
-	"time"
 	"path/filepath"
 	"strconv"
-	
+	"sync"
+	"time"
+
 	"crypto/sha256"
-    "encoding/hex"
+	"encoding/hex"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/sync/errgroup"
 )
 
 // ===========================================================================
@@ -77,10 +88,19 @@ import (
 // ===========================================================================
 
 const (
-	contentTypeV1 = "application/vnd.x.restic.rest.v1"
-	contentTypeV2 = "application/vnd.x.restic.rest.v2"
-    DefaultDirMode  os.FileMode = 0700 // rwx------ (per le cartelle)
-    DefaultFileMode os.FileMode = 0600 // rwx------ (per i file)
+	contentTypeV1               = "application/vnd.x.restic.rest.v1"
+	contentTypeV2               = "application/vnd.x.restic.rest.v2"
+	DefaultDirMode  os.FileMode = 0700 // rwx------ (per le cartelle)
+	DefaultFileMode os.FileMode = 0600 // rwx------ (per i file)
+
+	// maxListWorkers limita quante sottocartelle a 2 caratteri vengono lette
+	// in parallelo durante un LIST. La directory "data" ne ha fino a 256
+	// (00-ff): leggerle una alla volta è il vero collo di bottiglia rimasto
+	// su repository grandi, anche con l'API v2. 32 è un buon compromesso:
+	// abbastanza per saturare le syscall readdir su SSD, abbastanza poco da
+	// non competere per I/O con upload/download in corso (il list non passa
+	// dal semaforo globale backupSemaphore).
+	maxListWorkers = 32
 )
 
 // isV2Request controlla se il client ha richiesto esplicitamente API v2.
@@ -105,25 +125,28 @@ func sendJSON(w http.ResponseWriter, contentType string, data []byte) {
 // handleSave scrive un oggetto restic su disco in modo atomico.
 //
 // THROTTLING SUL READER (non sul writer):
-//   Il rate limiting avviene su r.Body (ingresso dati), non sul file writer.
-//   Motivo: frenare il reader alla fonte impedisce al buffer di riempirsi
-//   prima che il rate limiter possa intervenire. Frenare il writer lascerebbe
-//   accumulare dati in memoria senza controllo — sbagliato per file grandi.
-//   ThrottledReader chiama WaitN() DOPO aver letto i byte effettivi, quindi
-//   aspetta esattamente per i byte ricevuti, non per una stima.
+//
+//	Il rate limiting avviene su r.Body (ingresso dati), non sul file writer.
+//	Motivo: frenare il reader alla fonte impedisce al buffer di riempirsi
+//	prima che il rate limiter possa intervenire. Frenare il writer lascerebbe
+//	accumulare dati in memoria senza controllo — sbagliato per file grandi.
+//	ThrottledReader chiama WaitN() DOPO aver letto i byte effettivi, quindi
+//	aspetta esattamente per i byte ricevuti, non per una stima.
 //
 // SCRITTURA ATOMICA (temp file + rename):
-//   La scrittura avviene su un file temporaneo nella STESSA directory del
-//   file finale. Il rename finale è atomico su Linux (POSIX garantito) solo
-//   se sorgente e destinazione sono sullo stesso filesystem — per questo
-//   il temp file deve stare nella stessa directory, non in /tmp.
-//   Se il processo crasha durante la scrittura, il file temporaneo rimane
-//   ma non è mai visibile come file restic valido.
+//
+//	La scrittura avviene su un file temporaneo nella STESSA directory del
+//	file finale. Il rename finale è atomico su Linux (POSIX garantito) solo
+//	se sorgente e destinazione sono sullo stesso filesystem — per questo
+//	il temp file deve stare nella stessa directory, non in /tmp.
+//	Se il processo crasha durante la scrittura, il file temporaneo rimane
+//	ma non è mai visibile come file restic valido.
 //
 // IMMUTABILITÀ:
-//   I pack file restic non vengono mai sovrascritti. Se il file esiste già,
-//   rispondiamo 200 senza toccare nulla. Questo è by design nel protocollo
-//   restic: il nome del file È il suo SHA-256, quindi se esiste è già corretto.
+//
+//	I pack file restic non vengono mai sovrascritti. Se il file esiste già,
+//	rispondiamo 200 senza toccare nulla. Questo è by design nel protocollo
+//	restic: il nome del file È il suo SHA-256, quindi se esiste è già corretto.
 func handleSave(w http.ResponseWriter, r *http.Request) {
 	user := chi.URLParam(r, "user")
 	cfg := getConfig()
@@ -137,19 +160,19 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	
-	  // deadline di lettura: se il client non invia dati per X secondi, chiudi
-    if tc, ok := r.Body.(interface{ SetReadDeadline(time.Time) error }); ok {
-        tc.SetReadDeadline(time.Now().Add(10 * time.Minute))
-    }
- 
+
+	// deadline di lettura: se il client non invia dati per X secondi, chiudi
+	if tc, ok := r.Body.(interface{ SetReadDeadline(time.Time) error }); ok {
+		tc.SetReadDeadline(time.Now().Add(10 * time.Minute))
+	}
+
 	dir := filepath.Dir(finalPath)
 	if err := os.MkdirAll(dir, DefaultDirMode); err != nil {
 		log.Printf("ERROR save MkdirAll %s: %v", dir, err)
 		http.Error(w, "Errore directory", http.StatusInternalServerError)
 		return
 	}
- 
+
 	// File temporaneo nella stessa directory del file finale:
 	// il rename è atomico solo se sorgente e destinazione sono sullo stesso filesystem.
 	tmp, err := os.CreateTemp(dir, "up-*")
@@ -161,13 +184,13 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 	tmpName := tmp.Name()
 	// Remove è no-op se il rename ha già avuto successo — sicuro chiamarlo sempre.
 	defer os.Remove(tmpName)
-	
+
 	if err := tmp.Chmod(DefaultFileMode); err != nil {
 		log.Printf("ERROR chmod %s: %v", tmpName, err)
 		http.Error(w, "Errore chmod file", http.StatusInternalServerError)
 		return
 	}
-	
+
 	//Check quota
 	dst_quota, status, err := checkAndWrap(r, tmp, user)
 	if err != nil {
@@ -177,19 +200,19 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
- 
+
 	// Throttle sul reader: frena l'ingresso dei dati prima che entrino nel buffer.
 	// Corretto perché WaitN viene chiamato DOPO aver letto i byte effettivi,
 	// quindi aspetta esattamente per i byte letti, non per una stima.
 	src := throttleR(r.Body, user, cfg, r.Context())
 	des := throttleW(dst_quota, user, cfg, r.Context())
- 
+
 	buf := bufferPool.Get().([]byte)
 	defer bufferPool.Put(buf)
- 
+
 	hasher := sha256.New()
 	n, err := io.CopyBuffer(des, io.TeeReader(src, hasher), buf)
-	
+
 	if err == nil && hex.EncodeToString(hasher.Sum(nil)) != id {
 		tmp.Close()
 		os.Remove(tmpName)
@@ -197,7 +220,7 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "ERROR hash mismatch", http.StatusBadRequest)
 		return
 	}
-	
+
 	if err != nil {
 		tmp.Close()
 		log.Printf("ERROR save CopyBuffer %s: %v", finalPath, err)
@@ -215,7 +238,7 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Errore sync", http.StatusInternalServerError)
 		return
 	}
-		
+
 	tmp.Close()
 
 	// Rename atomico: il file finale appare già completo sul filesystem.
@@ -224,10 +247,10 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Errore rename", http.StatusInternalServerError)
 		return
 	}
- 
+
 	bytesTransferred.WithLabelValues(user, "up").Add(float64(n))
 	opsProcessed.WithLabelValues(user, "save").Inc()
- 
+
 	w.Header().Set("X-Bytes-Received", fmt.Sprintf("%d", n))
 	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusOK)
@@ -242,73 +265,75 @@ func handleSave(w http.ResponseWriter, r *http.Request) {
 // handleLoad invia un oggetto restic al client con supporto Range request.
 //
 // RANGE REQUEST (RFC 7233):
-//   Restic può richiedere solo una porzione di un pack file tramite
-//   l'header "Range: bytes=X-Y". Questo è fondamentale durante "restic restore":
-//   invece di scaricare l'intero pack file (anche gigabyte), restic scarica
-//   solo il blob specifico che gli serve, riducendo drasticamente il traffico.
-//   Senza supporto Range, ogni restore di un singolo file richiederebbe il
-//   download dell'intero pack file che lo contiene.
 //
-//   Risposta con Range: HTTP 206 Partial Content + Content-Range header.
-//   Risposta senza Range: HTTP 200 OK + intero file (comportamento normale).
+//	Restic può richiedere solo una porzione di un pack file tramite
+//	l'header "Range: bytes=X-Y". Questo è fondamentale durante "restic restore":
+//	invece di scaricare l'intero pack file (anche gigabyte), restic scarica
+//	solo il blob specifico che gli serve, riducendo drasticamente il traffico.
+//	Senza supporto Range, ogni restore di un singolo file richiederebbe il
+//	download dell'intero pack file che lo contiene.
+//
+//	Risposta con Range: HTTP 206 Partial Content + Content-Range header.
+//	Risposta senza Range: HTTP 200 OK + intero file (comportamento normale).
 //
 // CONTENT-LENGTH PRIMA DI WRITEHEADER:
-//   In Go, qualsiasi chiamata a w.Header().Set() DOPO w.WriteHeader() viene
-//   silenziosamente ignorata — gli header sono già stati inviati al client.
-//   Tutti gli header devono essere impostati prima di WriteHeader().
+//
+//	In Go, qualsiasi chiamata a w.Header().Set() DOPO w.WriteHeader() viene
+//	silenziosamente ignorata — gli header sono già stati inviati al client.
+//	Tutti gli header devono essere impostati prima di WriteHeader().
 func handleLoad(w http.ResponseWriter, r *http.Request) {
-    user := chi.URLParam(r, "user")
-    cfg := getConfig()
-    path := getPath(cfg.RepoDir, user, chi.URLParam(r, "type"), chi.URLParam(r, "id"))
+	user := chi.URLParam(r, "user")
+	cfg := getConfig()
+	path := getPath(cfg.RepoDir, user, chi.URLParam(r, "type"), chi.URLParam(r, "id"))
 
-    f, err := os.Open(path)
-    if err != nil {
-        if os.IsNotExist(err) {
-            w.Header().Set("Content-Length", "0")
-            w.WriteHeader(http.StatusNotFound)
-        } else {
-            log.Printf("ERROR load Open %s: %v", path, err)
-            http.Error(w, "Errore apertura", http.StatusInternalServerError)
-        }
-        return
-    }
-    defer f.Close()
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusNotFound)
+		} else {
+			log.Printf("ERROR load Open %s: %v", path, err)
+			http.Error(w, "Errore apertura", http.StatusInternalServerError)
+		}
+		return
+	}
+	defer f.Close()
 
-    info, err := f.Stat()
-    if err != nil {
-        log.Printf("ERROR load Stat %s: %v", path, err)
-        http.Error(w, "Errore stat", http.StatusInternalServerError)
-        return
-    }
+	info, err := f.Stat()
+	if err != nil {
+		log.Printf("ERROR load Stat %s: %v", path, err)
+		http.Error(w, "Errore stat", http.StatusInternalServerError)
+		return
+	}
 
-    // http.ServeContent gestisce Range, 206, Content-Length, Accept-Ranges
-    // in modo completamente corretto secondo RFC 7233.
-    // Il throttling NON può essere applicato qui perché ServeContent
-    // scrive direttamente su w — lo aggiungiamo solo se non c'è Range.
-    if r.Header.Get("Range") == "" && cfg.Users[user].MaxMbps > 0 {
-        // Nessun Range: possiamo fare throttling manuale
-        w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
-        w.Header().Set("Accept-Ranges", "bytes")
-        w.WriteHeader(http.StatusOK)
-        
-        src := throttleR(f, user, cfg, r.Context())
-        
-        buf := bufferPool.Get().([]byte)
-        defer bufferPool.Put(buf)
-        n, err := io.CopyBuffer(w, src, buf)
-        if err != nil {
-            log.Printf("WARN load CopyBuffer %s: %v", path, err)
-            return
-        }
-        bytesTransferred.WithLabelValues(user, "down").Add(float64(n))
-    } else {
-        // Con Range (o senza throttling): delega a ServeContent
-        // che gestisce tutti i casi edge del protocollo HTTP Range.
-        http.ServeContent(w, r, "", info.ModTime(), f)
-        bytesTransferred.WithLabelValues(user, "down").Add(float64(info.Size()))
-    }
+	// http.ServeContent gestisce Range, 206, Content-Length, Accept-Ranges
+	// in modo completamente corretto secondo RFC 7233.
+	// Il throttling NON può essere applicato qui perché ServeContent
+	// scrive direttamente su w — lo aggiungiamo solo se non c'è Range.
+	if r.Header.Get("Range") == "" && cfg.Users[user].MaxMbps > 0 {
+		// Nessun Range: possiamo fare throttling manuale
+		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.WriteHeader(http.StatusOK)
 
-    opsProcessed.WithLabelValues(user, "load").Inc()
+		src := throttleR(f, user, cfg, r.Context())
+
+		buf := bufferPool.Get().([]byte)
+		defer bufferPool.Put(buf)
+		n, err := io.CopyBuffer(w, src, buf)
+		if err != nil {
+			log.Printf("WARN load CopyBuffer %s: %v", path, err)
+			return
+		}
+		bytesTransferred.WithLabelValues(user, "down").Add(float64(n))
+	} else {
+		// Con Range (o senza throttling): delega a ServeContent
+		// che gestisce tutti i casi edge del protocollo HTTP Range.
+		http.ServeContent(w, r, "", info.ModTime(), f)
+		bytesTransferred.WithLabelValues(user, "down").Add(float64(info.Size()))
+	}
+
+	opsProcessed.WithLabelValues(user, "load").Inc()
 }
 
 // ===========================================================================
@@ -318,19 +343,140 @@ func handleLoad(w http.ResponseWriter, r *http.Request) {
 // handleList elenca gli oggetti restic con supporto API v1 e v2.
 //
 // VERSIONING v1 vs v2:
-//   v1: array di stringhe  → ["abc123...", "def456..."]
-//   v2: array di oggetti   → [{"name":"abc123...","size":1234567}, ...]
 //
-//   Il client segnala la versione desiderata via Accept header.
-//   Il server risponde con il Content-Type corrispondente.
-//   Con v2 restic evita HEAD request separate per conoscere la dimensione
-//   dei file — su repo con migliaia di pack file è molto più veloce.
+//	v1: array di stringhe  → ["abc123...", "def456..."]
+//	v2: array di oggetti   → [{"name":"abc123...","size":1234567}, ...]
+//
+//	Il client segnala la versione desiderata via Accept header.
+//	Il server risponde con il Content-Type corrispondente.
+//	Con v2 restic evita HEAD request separate per conoscere la dimensione
+//	dei file — su repo con migliaia di pack file è molto più veloce.
 //
 // STRUTTURA DIRECTORY RESTIC:
-//   Restic organizza i pack file in sottodirectory a 2 caratteri:
-//   data/ab/abcdef1234...  (evita directory con troppi file)
-//   Scendiamo manualmente di un livello con os.ReadDir invece di
-//   filepath.Walk — molto più veloce perché non è ricorsivo.
+//
+//	Restic organizza i pack file in sottodirectory a 2 caratteri:
+//	data/ab/abcdef1234...  (evita directory con troppi file)
+//	Scendiamo manualmente di un livello con os.ReadDir invece di
+//	filepath.Walk — molto più veloce perché non è ricorsivo.
+//
+// fileEntry rappresenta un oggetto restic con nome e dimensione.
+// Usata internamente per costruire sia la risposta v1 (solo Name) che v2
+// (Name + Size).
+type fileEntry struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+}
+
+// listSubdir legge una singola sottocartella a 2 caratteri (es. "data/ab/")
+// e restituisce i file trovati. Isolata in una funzione propria così può
+// girare come unità di lavoro indipendente in listAll.
+//
+// ERRORI: un file o una cartella SPARITI nel frattempo (fs.ErrNotExist, es.
+// cancellati da un prune concorrente) vengono ignorati. Qualsiasi altro
+// errore (permission denied, I/O error...) viene restituito: un listing
+// incompleto fatto passare per completo è peggio di un errore esplicito.
+func listSubdir(subDir string) ([]fileEntry, error) {
+	subEntries, err := os.ReadDir(subDir)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]fileEntry, 0, len(subEntries))
+	for _, se := range subEntries {
+		if se.IsDir() {
+			continue
+		}
+		info, err := se.Info()
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // cancellato tra ReadDir e Info: non è più nel repo
+			}
+			return nil, fmt.Errorf("stat %s: %w", filepath.Join(subDir, se.Name()), err)
+		}
+		files = append(files, fileEntry{Name: se.Name(), Size: info.Size()})
+	}
+	return files, nil
+}
+
+// listAll raccoglie tutti i file sotto prefix, leggendo le sottocartelle a
+// 2 caratteri IN PARALLELO con un worker pool (errgroup.SetLimit), invece
+// che una alla volta come nella versione precedente. Su repository con
+// centinaia di migliaia di pack file distribuiti in fino a 256 sottocartelle,
+// questo trasforma N syscall readdir sequenziali in N/maxListWorkers "onde"
+// concorrenti — il guadagno è sostanziale su SSD locale.
+//
+// POLITICA DEGLI ERRORI:
+//   - sottocartella/file sparito a metà giro (fs.ErrNotExist): saltato in
+//     silenzio, è una race normale con una delete/prune concorrente;
+//   - qualsiasi altro errore (tipicamente permission denied): il listing
+//     FALLISCE e handleList risponde 500. Restic vede l'errore e si ferma,
+//     invece di lavorare (check/prune/rebuild-index) su una lista monca.
+func listAll(ctx context.Context, prefix string, entries []os.DirEntry) ([]fileEntry, error) {
+	var mu sync.Mutex
+	result := make([]fileEntry, 0, len(entries))
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(maxListWorkers)
+
+	var topErr error
+	for _, e := range entries {
+		e := e // cattura la variabile per la closure
+		if !e.IsDir() {
+			info, err := e.Info()
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				topErr = fmt.Errorf("stat %s: %w", filepath.Join(prefix, e.Name()), err)
+				break
+			}
+			mu.Lock() // le goroutine già partite appendono sullo stesso slice
+			result = append(result, fileEntry{Name: e.Name(), Size: info.Size()})
+			mu.Unlock()
+			continue
+		}
+		g.Go(func() error {
+			select {
+			case <-gctx.Done():
+				return gctx.Err()
+			default:
+			}
+			subDir := filepath.Join(prefix, e.Name())
+			files, err := listSubdir(subDir)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					return nil // sottocartella sparita nel frattempo
+				}
+				return err // errore reale: annulla le altre goroutine e fallisce il list
+			}
+			mu.Lock()
+			result = append(result, files...)
+			mu.Unlock()
+			return nil
+		})
+	}
+
+	// Wait va sempre chiamato, anche dopo un break: evita goroutine orfane.
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	if topErr != nil {
+		return nil, topErr
+	}
+	return result, nil
+}
+
+// handleList elenca gli oggetti restic con supporto API v1 e v2, leggendo
+// le sottocartelle in parallelo (vedi listAll).
+//
+// VERSIONING v1 vs v2:
+//
+//	v1: array di stringhe  → ["abc123...", "def456..."]
+//	v2: array di oggetti   → [{"name":"abc123...","size":1234567}, ...]
+//
+//	Il client segnala la versione desiderata via Accept header.
+//	Il server risponde con il Content-Type corrispondente.
+//	Con v2 restic evita HEAD request separate per conoscere la dimensione
+//	dei file — su repo con migliaia di pack file è molto più veloce.
 func handleList(w http.ResponseWriter, r *http.Request) {
 	user := chi.URLParam(r, "user")
 	cfg := getConfig()
@@ -355,45 +501,14 @@ func handleList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	files, err := listAll(r.Context(), prefix, entries)
+	if err != nil {
+		log.Printf("ERROR list %s: %v", prefix, err)
+		http.Error(w, "Errore listing", http.StatusInternalServerError)
+		return
+	}
+
 	if v2 {
-		// --- API v2: oggetti con name + size ---
-		// os.DirEntry.Info() non fa una syscall aggiuntiva se i metadati
-		// sono già stati letti da ReadDir (Linux li include nella getdents64).
-		type fileEntry struct {
-			Name string `json:"name"`
-			Size int64  `json:"size"`
-		}
-		files := make([]fileEntry, 0, len(entries))
-
-		for _, e := range entries {
-			if e.IsDir() {
-				subDir := filepath.Join(prefix, e.Name())
-				subEntries, err := os.ReadDir(subDir)
-				if err != nil {
-					log.Printf("WARN list v2 ReadDir subdir %s: %v", subDir, err)
-					continue
-				}
-				for _, se := range subEntries {
-					if se.IsDir() {
-						continue
-					}
-					info, err := se.Info()
-					if err != nil {
-						log.Printf("WARN list v2 Info %s: %v", se.Name(), err)
-						continue
-					}
-					files = append(files, fileEntry{Name: se.Name(), Size: info.Size()})
-				}
-			} else {
-				info, err := e.Info()
-				if err != nil {
-					log.Printf("WARN list v2 Info %s: %v", e.Name(), err)
-					continue
-				}
-				files = append(files, fileEntry{Name: e.Name(), Size: info.Size()})
-			}
-		}
-
 		data, err := json.Marshal(files)
 		if err != nil {
 			log.Printf("ERROR list v2 Marshal: %v", err)
@@ -401,29 +516,12 @@ func handleList(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sendJSON(w, contentTypeV2, data)
-
 	} else {
 		// --- API v1: solo nomi ---
-		ids := make([]string, 0, len(entries))
-
-		for _, e := range entries {
-			if e.IsDir() {
-				subDir := filepath.Join(prefix, e.Name())
-				subEntries, err := os.ReadDir(subDir)
-				if err != nil {
-					log.Printf("WARN list v1 ReadDir subdir %s: %v", subDir, err)
-					continue
-				}
-				for _, se := range subEntries {
-					if !se.IsDir() {
-						ids = append(ids, se.Name())
-					}
-				}
-			} else {
-				ids = append(ids, e.Name())
-			}
+		ids := make([]string, 0, len(files))
+		for _, f := range files {
+			ids = append(ids, f.Name)
 		}
-
 		data, err := json.Marshal(ids)
 		if err != nil {
 			log.Printf("ERROR list v1 Marshal: %v", err)
@@ -443,14 +541,16 @@ func handleList(w http.ResponseWriter, r *http.Request) {
 // handleDelete rimuove un oggetto dal repository.
 //
 // APPEND-ONLY MODE:
-//   Se attivo, qualsiasi tentativo di cancellazione risponde 403 Forbidden.
-//   Questo protegge i backup anche se le credenziali restic vengono
-//   compromesse — un attaccante non può cancellare gli snapshot.
-//   La cancellazione deve avvenire manualmente sul filesystem del server.
+//
+//	Se attivo, qualsiasi tentativo di cancellazione risponde 403 Forbidden.
+//	Questo protegge i backup anche se le credenziali restic vengono
+//	compromesse — un attaccante non può cancellare gli snapshot.
+//	La cancellazione deve avvenire manualmente sul filesystem del server.
 //
 // AGGIORNAMENTO QUOTA:
-//   Leggiamo la dimensione del file PRIMA di cancellarlo per aggiornare
-//   il contatore di utilizzo disco del quota manager.
+//
+//	Leggiamo la dimensione del file PRIMA di cancellarlo per aggiornare
+//	il contatore di utilizzo disco del quota manager.
 func handleDelete(w http.ResponseWriter, r *http.Request) {
 	cfg := getConfig()
 	if cfg.AppendOnly {
@@ -462,19 +562,17 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 
 	// Leggi la dimensione prima di rimuovere per aggiornare la quota.
 	if info, err := os.Stat(path); err == nil {
-	size := info.Size()
-	if qm := getQuota(user); qm != nil {
-				qm.decUsage(size)
-			}
+		size := info.Size()
+		if qm := getQuota(user); qm != nil {
+			qm.decUsage(size)
 		}
+	}
 
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		log.Printf("ERROR delete Remove %s: %v", path, err)
 		http.Error(w, "Errore eliminazione", http.StatusInternalServerError)
 		return
 	}
-	
-	
 
 	opsProcessed.WithLabelValues(user, "delete").Inc()
 	w.Header().Set("Content-Length", "0")
@@ -488,15 +586,17 @@ func handleDelete(w http.ResponseWriter, r *http.Request) {
 // handleHead verifica l'esistenza di un oggetto senza trasferirne il contenuto.
 //
 // USO DA PARTE DI RESTIC:
-//   Restic chiama HEAD prima di ogni upload per la deduplicazione:
-//   se il pack file esiste già (200), non lo rimanda.
-//   Con API v2 questa chiamata è quasi eliminata per il listing (la dimensione
-//   è già inclusa), ma resta necessaria per verifiche puntuali.
+//
+//	Restic chiama HEAD prima di ogni upload per la deduplicazione:
+//	se il pack file esiste già (200), non lo rimanda.
+//	Con API v2 questa chiamata è quasi eliminata per il listing (la dimensione
+//	è già inclusa), ma resta necessaria per verifiche puntuali.
 //
 // REGOLA FONDAMENTALE IN GO:
-//   Content-Length DEVE essere impostato PRIMA di WriteHeader().
-//   Dopo WriteHeader() gli header sono già stati inviati e ogni
-//   modifica viene ignorata silenziosamente — bug difficile da debuggare.
+//
+//	Content-Length DEVE essere impostato PRIMA di WriteHeader().
+//	Dopo WriteHeader() gli header sono già stati inviati e ogni
+//	modifica viene ignorata silenziosamente — bug difficile da debuggare.
 func handleHead(w http.ResponseWriter, r *http.Request) {
 	user := chi.URLParam(r, "user")
 	cfg := getConfig()
@@ -524,10 +624,11 @@ func handleHead(w http.ResponseWriter, r *http.Request) {
 // Se risponde 404, restic si rifiuta di procedere con qualsiasi operazione.
 //
 // ERRORE "negative content length":
-//   Se Content-Length non viene impostato prima di WriteHeader(), il valore
-//   risultante è -1 (non impostato). Restic interpreta questo come errore
-//   e riprova indefinitamente con backoff esponenziale.
-//   Soluzione: impostare sempre Content-Length prima di WriteHeader().
+//
+//	Se Content-Length non viene impostato prima di WriteHeader(), il valore
+//	risultante è -1 (non impostato). Restic interpreta questo come errore
+//	e riprova indefinitamente con backoff esponenziale.
+//	Soluzione: impostare sempre Content-Length prima di WriteHeader().
 func handleConfigHead(w http.ResponseWriter, r *http.Request) {
 	user := chi.URLParam(r, "user")
 	cfg := getConfig()
@@ -591,7 +692,7 @@ func handleConfigSave(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := os.MkdirAll(filepath.Dir(path), DefaultDirMode); err != nil {
-                log.Printf("ERROR config save MkdirAll %s: %v", path, err)
+		log.Printf("ERROR config save MkdirAll %s: %v", path, err)
 		http.Error(w, "Errore directory", http.StatusInternalServerError)
 		return
 	}
@@ -649,19 +750,85 @@ func handleCreateRepo(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// ===========================================================================
+// QUOTA STATUS  (GET /{user}/quota)
+// ===========================================================================
+
+// quotaStatus è il corpo JSON restituito da handleQuotaStatus.
+// I numeri sono puntatori: con omitempty un puntatore a 0 viene comunque
+// scritto (0 è un valore vero, es. "remaining_bytes": 0 a quota piena),
+// mentre nil — utente senza quota — viene omesso invece di mostrare 0
+// byte usati, che sarebbe falso.
+type quotaStatus struct {
+	Unlimited      bool   `json:"unlimited"`
+	UsedBytes      *int64 `json:"used_bytes,omitempty"`
+	MaxBytes       *int64 `json:"max_bytes,omitempty"`
+	RemainingBytes *int64 `json:"remaining_bytes,omitempty"`
+}
+
+// handleQuotaStatus espone quanto spazio un utente ha usato e quanto gli
+// resta disponibile. NON fa parte del protocollo REST di restic — è un
+// endpoint di gestione proprio di HaveRest, utile per script di
+// monitoraggio o per un controllo rapido prima di un backup pesante:
+//
+//	curl -u utente1:pass https://backup.esempio.it/utente1/quota
+//
+// SICUREZZA:
+//
+//	Passa dallo stesso AuthMiddleware degli altri endpoint sotto /{user}:
+//	l'utente autenticato deve corrispondere al {user} nel path, quindi un
+//	utente vede solo la propria quota, mai quella di un altro.
+//
+// PERCHÉ NIENTE FALLBACK CON tallySize():
+//
+//	Se l'utente non ha una quota configurata (max_bytes = 0), non calcoliamo
+//	comunque l'uso reale scandendo il disco: costerebbe una tallySize()
+//	completa ad ogni chiamata solo per rispondere "illimitato". Il contatore
+//	in memoria di quotaManager esiste solo per chi ha un limite attivo.
+func handleQuotaStatus(w http.ResponseWriter, r *http.Request) {
+	user := chi.URLParam(r, "user")
+
+	qm := getQuota(user)
+	if qm == nil {
+		data, _ := json.Marshal(quotaStatus{Unlimited: true})
+		sendJSON(w, "application/json", data)
+		return
+	}
+
+	used := qm.spaceUsed()
+	max := qm.maxBytes
+	remaining := qm.spaceRemaining()
+	if remaining < 0 {
+		remaining = 0 // es. limite abbassato con un reload: non mostrare negativi
+	}
+	status := quotaStatus{
+		Unlimited:      false,
+		UsedBytes:      &used,
+		MaxBytes:       &max,
+		RemainingBytes: &remaining,
+	}
+	data, err := json.Marshal(status)
+	if err != nil {
+		log.Printf("ERROR quota status Marshal %s: %v", user, err)
+		http.Error(w, "Errore encoding", http.StatusInternalServerError)
+		return
+	}
+	sendJSON(w, "application/json", data)
+}
+
 // handleConfigHead verifica se la config del repository esiste.
 // Restic lo chiama prima di init per sapere se il repo è già inizializzato.
 //func handleConfigHead(w http.ResponseWriter, r *http.Request) {
-    //user := chi.URLParam(r, "user")
-    //cfg := getConfig()
-    //path := getPath(cfg.RepoDir, user, "config", "")
+//user := chi.URLParam(r, "user")
+//cfg := getConfig()
+//path := getPath(cfg.RepoDir, user, "config", "")
 
-    //info, err := os.Stat(path)
-    //if err != nil {
-        //w.Header().Set("Content-Length", "0") 
-        //w.WriteHeader(http.StatusNotFound)     
-        //return
-    //}
-    //w.Header().Set("Content-Length", fmt.Sprintf("%d", info.Size())) 
-    //w.WriteHeader(http.StatusOK)                                      
+//info, err := os.Stat(path)
+//if err != nil {
+//w.Header().Set("Content-Length", "0")
+//w.WriteHeader(http.StatusNotFound)
+//return
+//}
+//w.Header().Set("Content-Length", fmt.Sprintf("%d", info.Size()))
+//w.WriteHeader(http.StatusOK)
 //}

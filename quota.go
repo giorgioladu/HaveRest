@@ -1,5 +1,10 @@
 package main
 
+// ---- v1.2 ----
+// quotaManager conosce il proprio utente; gauge Prometheus della quota aggiornate
+// a ogni scrittura/cancellazione e ripulite al reload. Il campo path è riservato
+// a un futuro controllo di confinamento nella cartella dell'utente.
+
 import (
 	"fmt"
 	"io"
@@ -18,9 +23,10 @@ import (
 // quotaManager tiene traccia dell'utilizzo disco per ogni utente.
 // L'accesso a repoSize avviene sempre tramite sync/atomic — thread-safe.
 type quotaManager struct {
-	path        string
-	maxBytes    int64 // 0 = nessun limite
-	repoSize    int64 // accesso solo via atomic
+	user     string
+	path     string
+	maxBytes int64 // 0 = nessun limite
+	repoSize int64 // accesso solo via atomic
 }
 
 // quotaRegistry mappa ogni utente al proprio quotaManager.
@@ -36,6 +42,14 @@ var (
 func initQuotas(cfg Config) {
 	newQuotas := make(map[string]*quotaManager)
 
+	// Reset delle gauge prima di ripopolarle: se al reload un utente perde
+	// la quota (max_bytes riportato a 0) o viene rimosso dalla config, la
+	// sua metrica non deve restare "congelata" con l'ultimo valore visto —
+	// altrimenti Prometheus mostrerebbe per sempre un consumo residuo per
+	// un utente che non ha più (o non ha mai avuto) un limite attivo.
+	quotaUsedBytes.Reset()
+	quotaMaxBytes.Reset()
+
 	for user, entry := range cfg.Users {
 		if entry.MaxBytes <= 0 {
 			// Nessun limite configurato per questo utente — skip.
@@ -43,6 +57,7 @@ func initQuotas(cfg Config) {
 		}
 		userPath := filepath.Join(cfg.RepoDir, user)
 		qm := &quotaManager{
+			user:     user,
 			path:     userPath,
 			maxBytes: entry.MaxBytes,
 		}
@@ -55,6 +70,9 @@ func initQuotas(cfg Config) {
 			atomic.StoreInt64(&qm.repoSize, 0)
 		}
 		newQuotas[user] = qm
+
+		quotaUsedBytes.WithLabelValues(user).Set(float64(qm.spaceUsed()))
+		quotaMaxBytes.WithLabelValues(user).Set(float64(qm.maxBytes))
 	}
 
 	quotasMu.Lock()
@@ -121,6 +139,7 @@ func (w *quotaWriter) Write(p []byte) (int, error) {
 	n, err := w.Writer.Write(p)
 	if n > 0 {
 		atomic.AddInt64(&w.qm.repoSize, int64(n))
+		quotaUsedBytes.WithLabelValues(w.qm.user).Set(float64(w.qm.spaceUsed()))
 	}
 	return n, err
 }
@@ -142,9 +161,12 @@ func (qm *quotaManager) spaceUsed() int64 {
 	return atomic.LoadInt64(&qm.repoSize)
 }
 
-// decUsage decrementa il contatore quando un file viene cancellato.
+// decUsage decrementa il contatore quando un file viene cancellato, e
+// aggiorna la gauge Prometheus corrispondente così il valore esposto
+// resta coerente senza aspettare il prossimo reload/scrape ricalcolato.
 func (qm *quotaManager) decUsage(by int64) {
 	atomic.AddInt64(&qm.repoSize, -by)
+	quotaUsedBytes.WithLabelValues(qm.user).Set(float64(qm.spaceUsed()))
 }
 
 // tallySize calcola ricorsivamente la dimensione di una directory su disco.

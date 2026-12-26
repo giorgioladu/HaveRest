@@ -1,5 +1,8 @@
 package main
 
+// ---- v1.2 ----
+// Versione 1.2. Nuova route GET /{user}/quota. Aggiornato il testo di aiuto (-h).
+
 import (
 	"context"
 	"flag"
@@ -17,7 +20,7 @@ import (
 )
 
 const (
-	VERSION = "1.1.rc8"
+	VERSION = "1.2"
 	AUTHOR  = "Giorgio"
 	YEAR    = "2026"
 )
@@ -77,6 +80,11 @@ func printUsage(progname string) {
      }
    }
 
+ ENDPOINT EXTRA (non fanno parte del protocollo restic):
+   GET /{user}/quota   Stato quota dell'utente autenticato (JSON):
+                       used_bytes, max_bytes, remaining_bytes
+   GET /metrics        Metriche Prometheus (credenziali metrics_user/pass)
+
  SEGNALI:
    SIGHUP    Ricarica la configurazione senza riavviare
    SIGTERM   Graceful shutdown (attende max 30s)
@@ -100,10 +108,10 @@ func main() {
 	// Sostituisce il messaggio di errore di default di Go ("Usage of ...:")
 	flag.Usage = func() { printUsage(progname) }
 
-	flagConfig  := flag.String("f", "config.json", "")
-	flagPort    := flag.String("p", "8000", "")
+	flagConfig := flag.String("f", "config.json", "")
+	flagPort := flag.String("p", "8000", "")
 	flagVersion := flag.Bool("v", false, "")
-	flagHelp    := flag.Bool("h", false, "")
+	flagHelp := flag.Bool("h", false, "")
 
 	flag.Parse()
 
@@ -160,16 +168,17 @@ func main() {
 		// Restic include il nome utente nel path: /{user}/config, /{user}/data/...
 		r.Route("/{user}", func(r chi.Router) {
 			r.Post("/", handleCreateRepo)
-			r.Head("/config", handleConfigHead)     
+			r.Head("/config", handleConfigHead)
 			r.Get("/config", handleConfigLoad)
 			r.Post("/config", handleConfigSave)
+			r.Get("/quota", handleQuotaStatus)
 
 			r.Route("/{type}", func(r chi.Router) {
-			r.Get("/", handleList)
-			r.Get("/{id}", handleLoad)
-			r.Post("/{id}", handleSave)
-			r.Delete("/{id}", handleDelete)
-			r.Head("/{id}", handleHead)
+				r.Get("/", handleList)
+				r.Get("/{id}", handleLoad)
+				r.Post("/{id}", handleSave)
+				r.Delete("/{id}", handleDelete)
+				r.Head("/{id}", handleHead)
 			})
 		})
 	})
@@ -177,11 +186,11 @@ func main() {
 	// --- Server HTTP ---
 	addr := ":" + *flagPort
 	srv := &http.Server{
-		Addr:         addr,
-		Handler:      r,
-		ReadTimeout:  10 * time.Minute,
-		WriteTimeout: 10 * time.Minute,
-		IdleTimeout:  240 * time.Second,
+		Addr:              addr,
+		Handler:           r,
+		ReadTimeout:       10 * time.Minute,
+		WriteTimeout:      10 * time.Minute,
+		IdleTimeout:       240 * time.Second,
 		ReadHeaderTimeout: 5 * time.Minute,
 	}
 

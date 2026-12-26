@@ -3,19 +3,19 @@
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation; either version 2 of the License, or
  * (at your option) any later version.
- * 
+ *
  * This program is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
- * 
+ *
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
  * MA 02110-1301, USA.
- * 
+ *
  */
- 
+
 package main
 
 import (
@@ -107,6 +107,7 @@ func throttleW(w io.Writer, user string, cfg Config, ctx context.Context) io.Wri
 		ctx: ctx,
 	}
 }
+
 // throttle avvolge un reader con il ThrottledReader se l'utente ha un limite
 // configurato, altrimenti restituisce il reader originale invariato.
 func throttleR(r io.Reader, user string, cfg Config, ctx context.Context) io.Reader {
@@ -126,14 +127,14 @@ func throttleR(r io.Reader, user string, cfg Config, ctx context.Context) io.Rea
 // per evitare directory con troppi file su filesystem lenti.
 
 func getPath(repoDir, user, bType, id string) string {
-    if bType == "config" {
-        return filepath.Join(repoDir, user, "config")
-    }
-    // Solo "data" usa sottodirectory a 2 caratteri per evitare
-    // directory con troppi file. Gli altri tipi (keys, snapshots,
-    // index, locks) sono sempre piatti.
-    if bType == "data" && len(id) > 2 {
-        return filepath.Join(repoDir, user, bType, id[:2], id)
-    }
-    return filepath.Join(repoDir, user, bType, id)
+	if bType == "config" {
+		return filepath.Join(repoDir, user, "config")
+	}
+	// Solo "data" usa sottodirectory a 2 caratteri per evitare
+	// directory con troppi file. Gli altri tipi (keys, snapshots,
+	// index, locks) sono sempre piatti.
+	if bType == "data" && len(id) > 2 {
+		return filepath.Join(repoDir, user, bType, id[:2], id)
+	}
+	return filepath.Join(repoDir, user, bType, id)
 }

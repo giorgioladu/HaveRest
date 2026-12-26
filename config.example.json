@@ -6,12 +6,14 @@
   "metrics_pass":        "cambia-questa-password",
   "users": {
     "utente1": {
-      "hash":    "$2a$10$HASH_GENERATO_DA_hashpw.go_VAI_NELLE_ISTRUZIONI",
-      "max_mbps": 50
+      "hash":      "$2a$12$HASH_GENERATO_DA_hashpw.go_VAI_NELLE_ISTRUZIONI",
+      "max_mbps":  50,
+      "max_bytes": 500000000000
     },
     "utente2": {
-      "hash":    "$2a$10$HASH_GENERATO_DA_hashpw.go_VAI_NELLE_ISTRUZIONI",
-      "max_mbps": 0
+      "hash":      "$2a$12$HASH_GENERATO_DA_hashpw.go_VAI_NELLE_ISTRUZIONI",
+      "max_mbps":  0,
+      "max_bytes": 0
     }
   }
 }
