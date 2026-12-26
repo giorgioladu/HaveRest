@@ -1,15 +1,17 @@
 # Binario compilato
 haverest
 haverest.exe
+haverest
+hashpw
  
 # Config con credenziali (MAI committare!)
 config.json
  
 # Directory repository (dati utenti)
 repos/
+dist/
  
 # Strumenti temporanei
-hashpw.go
 /tmp/
  
 # Go
